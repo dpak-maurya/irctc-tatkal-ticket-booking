@@ -1,6 +1,10 @@
 import Logger from './logger';
 import extractTextFromImage from './ocr-reader';
 import {
+  findIrctcError,
+  isLoaderVisible,
+  tokenSnapshot,
+  sessionTokensChanged,
   ERROR_MESSAGE_DEFAULT,
   ERROR_DISMISS_DEFAULT,
   ERROR_TOAST_LINK_DEFAULT,
@@ -884,40 +888,31 @@ async function scrollToFoundTrainAndSelectClass() {
   );
 }
 // refresh the train by re-clicking the selected accommodation class so IRCTC re-sends the availability enquiry.
-async function refreshTrain() {
-  try {
-    const rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
-    if (!rootElement) { Logger.warn('refreshTrain: train row not found.'); return; }
-    const classes = rootElement.querySelectorAll(AVAILABLE_CLASS);
-    let target = null;
-    for (const el of classes) {
-      const nameEl = el.querySelector('strong');
-      if (!nameEl) continue;
-      if (textIncludes(nameEl.textContent, accommodationClass)) { target = el; break; }
-    }
-    await delay(100);
-    if (target) { await humanClick(target); }
-    else {
-      // IRCTC removes the class buttons after a failed enquiry; fall back to
-      // the tab strip so the enquiry is still re-sent.
-      const firstTab = rootElement.querySelector('p-tabmenu li a>div') || rootElement.querySelector(SELECTED_CLASS_TAB);
-      if (firstTab) { Logger.warn('refreshTrain: class buttons missing, using tab fallback.'); await humanClick(firstTab); }
-      else { Logger.warn('refreshTrain: no class tab or button to refresh with.'); }
-    }
-  } catch (error) {
-    Logger.error('An error occurred while refreshing the train:', error);
-  }
+function requestedRow() {
+  const heading = Array.from(document.querySelectorAll(FIND_TRAIN_NUMBER)).find(el =>
+    (el.textContent.match(/\b\d{5}\b/g) || []).includes(String(trainNumber).trim()));
+  return heading?.closest(TRAIN_COMPONENT);
+}
+function requestedClass(el) {
+  const tokens = (el?.textContent || '').toUpperCase().match(/[A-Z0-9]+/g) || [];
+  return tokens.includes(String(accommodationClass).trim().toUpperCase());
+}
+function refreshTarget(row) {
+  return Array.from(row.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong'))) ||
+    Array.from(row.querySelectorAll('p-tabmenu li a')).find(requestedClass);
 }
 async function selectAvailableTicket() {
-  let rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
+  let rootElement = requestedRow();
+  if (!rootElement || !requestedClass(rootElement.querySelector(SELECTED_CLASS_TAB)) || !refreshTarget(rootElement)) return false;
 
   // Select the first available date
-  const availableDateElement = rootElement.querySelector(AVAILABLE_CLASS);
+  const availableDateElement = refreshTarget(rootElement);
 
   if (availableDateElement) {
     // Extract the date string from the first strong element
-    const avlDate = availableDateElement.querySelector('strong').textContent;
+    const avlDate = availableDateElement.querySelector('strong')?.textContent || '';
     const availableSeatElement = availableDateElement.querySelector('.AVAILABLE');
+    if (!requestedClass(availableDateElement.querySelector('strong'))) return false;
 
     if (!availableSeatElement && confirmberths) {
       Logger.warn('Confirm Births Seat are not available.');
@@ -925,7 +920,7 @@ async function selectAvailableTicket() {
       return false;
     }
     // Parse the date string to extract day and month
-    const [day, month] = avlDate.split(', ')[1].split(' ');
+    const [day, month] = (avlDate.split(', ')[1] || '').split(' ');
     const [tday,tmonth,_]= dateString.split('/');
 
     // Check if the formatted date matches the desired date '25/04'
@@ -939,9 +934,13 @@ async function selectAvailableTicket() {
         // The click runs through the booking gate so a Book Now can never be
         // fired while another booking step is in flight (the double-submit
         // that logged users out in PR #102 testing).
-        await bookingGate.run(async () => {
+        const clicked = await bookingGate.run(async () => {
+          if (!bookTicketButton.isConnected || rootElement !== requestedRow() || isLoaderVisible(LOADER) ||
+              !requestedClass(rootElement.querySelector(SELECTED_CLASS_TAB))) return false;
           await humanClick(bookTicketButton); // Click on the book ticket button
+          return true;
         });
+        if (!clicked) return false;
         // IRCTC holds the passenger page Continue for a minimum time (~45 s).
         // Arm the hold here so it is honoured before we click Continue.
         passengerHoldUntil = Date.now() + PASSENGER_MIN_HOLD_MS;
@@ -952,108 +951,48 @@ async function selectAvailableTicket() {
   return false; // Indicate that the ticket selection failed
 }
 // Create a new MutationObserver
-const observer = new MutationObserver((mutationsList, observer) => {
-  // Check if any mutations occurred
-  for (let mutation of mutationsList) {
-    // Check if nodes were added 
-    if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-      // Iterate over added nodes
-      for (let node of mutation.addedNodes) {
-        // Check if node matches the selector. Text and comment nodes (Angular
-        // adds comment anchors) have no matches(), so skip anything but elements.
-        if (node.nodeType === Node.ELEMENT_NODE && node.matches(LINK_INSERTED)) {
-          mutationCompletionCounter++;
-          Logger.info('Element refreshed: available accommodation classes');
+async function bookTicket() {
+  const base = Math.max(1000, Number(refreshTime) || 5000);
+  const deadline = Date.now() + 180000;
+  let requests = 0, nextRequest = 0;
+  let lastTokens = tokenSnapshot();
+  while (Date.now() < deadline) {
+    const row = requestedRow();
+    const error = findIrctcError(ERROR_MESSAGE);
+    const inline = row && findAvailabilityError(row, AVAILABILITY_ERROR);
+    if (error?.kind === 'terminal' || (inline && !isWorthRetrying(inline))) break;
+    if (row && !isLoaderVisible(LOADER)) {
+      if (!error && !inline && await selectAvailableTicket()) return true;
+      if (Date.now() >= nextRequest && refreshTarget(row)) {
+        if (requests >= 12) break;
+        // A transient reply usually rotates spa-csrf-token/AuthToken. Waiting
+        // for that rotation (bounded by the backoff) avoids firing the next
+        // enquiry with a stale token - the case that produced repeated errors.
+        let waited = 0, changed = false;
+        const budget = Math.max(base, Math.min(45000, base * 2 ** requests));
+        while (waited < Math.min(budget, 15000)) {
+          const now = tokenSnapshot();
+          if (sessionTokensChanged(lastTokens, now)) { changed = true; lastTokens = now; break; }
+          await delay(500); waited += 500;
+        }
+        Logger.info(changed ? 'IRCTC token rotated; retrying enquiry.' : 'Token unchanged within wait; retrying once.');
+        if (error || inline) await dismissIrctcError({ dismissSelector: ERROR_DISMISS, click: humanClick });
+        const current = requestedRow();
+        const target = current && refreshTarget(current);
+        if (target && !isLoaderVisible(LOADER)) {
+          await humanClick(target);
+          nextRequest = Date.now() + Math.max(base, Math.min(45000, base * 2 ** requests));
+          lastTokens = tokenSnapshot();
+          requests++;
         }
       }
     }
+    // Passive DOM check. Missing class, missing row or active loader: no click.
+    await delay(500);
   }
-});
-
-async function bookTicket() {
-  const startTime = new Date(); // Record the start time
-  await findRootTrain();
-
-  // No train found;
-  if (trainFoundAtPosition === -1) return;
-  let rootElement =
-  document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
-  // Start observing mutations on the parent element
-  observer.observe(rootElement, { childList: true, subtree: true });
-  
-  await scrollToFoundTrainAndSelectClass();
-
-  await delay(1000);
-
-  let stallStreak = 0;
-  const MAX_REFRESH_RETRIES = 12;
-  while (!isAvlEnquiryCompleted) {
-    // Check if any new mutations occurred since the last refresh
-    if (mutationCompletionCounter > 0) {
-        // Fresh availability rows arrived, so the last enquiry landed and we
-        // are no longer stalling.
-        stallStreak = 0;
-        try {
-            const ticketSelected = await selectAvailableTicket();
-            if (ticketSelected) {
-                isAvlEnquiryCompleted = true;
-                return;
-            } else {
-                // If ticket selection failed, reset the completion flag
-                isAvlEnquiryCompleted = false;
-                // Reset the counters
-                mutationCompletionCounter = 0;
-                await refreshTrain(); // Refresh the train
-            }
-        } catch (error) {
-            // Handle any errors that occur during ticket selection or train refresh
-            Logger.error("An error occurred:", error);
-        }
-    } else if (!isElementVisible(document.querySelector(LOADER))) {
-        // Nothing arrived and IRCTC is not waiting on a request, so the last
-        // enquiry failed ("We are experiencing High Load - Please retry."), which
-        // adds no availability rows. Ask again, as a person would press Refresh.
-        // Never while the loader is up, so a pending enquiry is not doubled.
-        const availabilityError = findAvailabilityError(rootElement, AVAILABILITY_ERROR);
-        if (availabilityError && !isWorthRetrying(availabilityError)) {
-          Logger.error("IRCTC rejected the availability request:", availabilityError);
-          alert("IRCTC says:\n\n" + availabilityError + "\n\nAuto refresh has stopped. Please continue manually.");
-          return;
-        }
-        if (stallStreak >= MAX_REFRESH_RETRIES) {
-          Logger.error("Max availability refresh retries reached — stopping to avoid hammering IRCTC.");
-          alert("IRCTC keeps returning high load. Auto refresh stopped after " + MAX_REFRESH_RETRIES + " retries. Please continue manually.");
-          return;
-        }
-        stallStreak += 1;
-        Logger.warn("No availability received. Refreshing the class again.", availabilityError);
-        // Dismiss any lingering IRCTC error toast before re-requesting.
-        await dismissIrctcError({ dismissSelector: ERROR_DISMISS_DEFAULT, click: humanClick });
-        await refreshTrain(); // Read-only re-check of the class availability.
-        // Wait for IRCTC to answer: either new rows appear or the error toast shows.
-        const settled = await waitForQuiet({
-          errorSelector: AVAILABILITY_ERROR,
-          loaderSelector: LOADER_DEFAULT,
-          settleMs: 1500,
-          timeoutMs: 8000,
-        });
-        if (!settled) Logger.warn("Page did not settle after refresh; retrying anyway.");
-    }
-    // Pace the loop: steady refresh normally, stepping up while IRCTC keeps
-    // refusing the enquiry (high load), so we never hammer a struggling server.
-    await delay(stallStreak > 0 ? refreshTime * stallStreak : refreshTime);
-  }
-
-  // Proceed with booking the ticket
-  const endTime = new Date(); // Record the end time
-  Logger.info(
-    'Search Train and Select Class Page Time taken:',
-    endTime - startTime,
-    'ms'
-  );
-  Logger.info(endTime);
+  alert('Could not confirm the requested train, class and availability. Please continue manually.');
+  return false;
 }
-// Function to check for the presence of the popup and close it if it exists
 async function closePopupToProceed() {
   let popup = document.querySelector(DIALOG_FROM);
   
@@ -1891,7 +1830,7 @@ async function advance(name, target, retryAction) {
     const prefix = result.reason === "terminal"
       ? "IRCTC stopped the booking"
       : "IRCTC kept failing through " + result.attempts + " retry attempt(s)";
-    alert(prefix + " at \"" + name + "\":\n\n" + result.error.message + "\n\nPlease continue manually.");
+    alert(prefix + " at \"" + name + "\":\n\n" + (result.error?.message || "The page did not advance. Please check the current page.") + "\n\nPlease continue manually.");
   }
   return result.ok;
 }
@@ -1931,7 +1870,7 @@ async function executeFunctions() {
     // select train and accommodation class < Page 1 >. bookTicket() carries its
     // own high-load recovery for the availability loop; re-entering it after a
     // rejected Book Now re-checks the class and clicks Book Now once.
-    await bookTicket();
+    if (!(await bookTicket())) return;
 
     if(autoProcessPopup){
       await closePopupToProceed();

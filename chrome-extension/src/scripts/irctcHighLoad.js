@@ -1,3 +1,27 @@
+
+/* -------------------- Token/session freshness (reference: user's 01 Oct project) -------------------- */
+// Reading tokens from the page/session does not make requests; it only records
+// whether IRCTC has rotated either value. Rotation after a failed enquiry is a
+// reliable sign the session is still alive and the retry will be accepted.
+function readIrctcTokens() {
+  const store = () => {
+    const get = (k) => { try { return sessionStorage.getItem(k) || localStorage.getItem(k) || ''; } catch { return ''; } };
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return {
+      csrf: (meta && meta.getAttribute('content')) || get('spa-csrf-token') || get('_csrfToken') || (window._csrfToken || ''),
+      auth: get('AuthToken') || get('authToken') || get('jwtToken') || '',
+    };
+  };
+  return store();
+}
+export function tokenSnapshot() {
+  const t = readIrctcTokens();
+  return { csrf: String(t.csrf || '').trim().replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, ''), auth: String(t.auth || '').trim() };
+}
+export function sessionTokensChanged(before, after) {
+  return !!(before && after && (before.csrf !== after.csrf || before.auth !== after.auth));
+}
+
 /* global module */
 
 /**

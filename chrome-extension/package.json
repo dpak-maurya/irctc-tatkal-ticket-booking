@@ -9,7 +9,7 @@
     "build:full": "npm run build && npm --prefix ../react-app run build",
     "watch": "webpack --config webpack.content.js --mode development --watch",
     "clean": "rm -rf ../dist",
-    "test": "node --import ./src/scripts/__tests__/register-ext-loader.mjs src/scripts/__tests__/irctcHighLoad.test.mjs && node --import ./src/scripts/__tests__/register-ext-loader.mjs src/scripts/__tests__/bookingFlow.test.mjs"
+    "test": "node --import ./src/scripts/__tests__/register-ext-loader.mjs src/scripts/__tests__/irctcHighLoad.test.mjs && node --import ./src/scripts/__tests__/register-ext-loader.mjs src/scripts/__tests__/bookingFlow.test.mjs && node --import ./src/scripts/__tests__/register-ext-loader.mjs src/scripts/__tests__/classSelection.test.mjs"
   },
   "devDependencies": {
     "@babel/core": "^7.25.9",
