@@ -893,22 +893,50 @@ function requestedRow() {
     (el.textContent.match(/\b\d{5}\b/g) || []).includes(String(trainNumber).trim()));
   return heading?.closest(TRAIN_COMPONENT);
 }
+function classTokens(value) {
+  const t = String(value || '').toUpperCase().match(/[A-Z0-9]+/g) || [];
+  const out = new Set(t);
+  if (t.includes('3A') || t.includes('3AC')) { out.add('3A'); out.add('3AC'); }
+  if (t.includes('2A') || t.includes('2AC')) { out.add('2A'); out.add('2AC'); }
+  if (t.includes('SL')) out.add('SLEEPER');
+  return out;
+}
 function requestedClass(el) {
-  const tokens = (el?.textContent || '').toUpperCase().match(/[A-Z0-9]+/g) || [];
-  return tokens.includes(String(accommodationClass).trim().toUpperCase());
+  if (!el) return false;
+  const wanted = classTokens(accommodationClass);
+  const tokens = classTokens(el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '');
+  for (const w of wanted) if (tokens.has(w)) return true;
+  return false;
 }
 function refreshTarget(row) {
-  return Array.from(row.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong'))) ||
-    Array.from(row.querySelectorAll('p-tabmenu li a')).find(requestedClass);
+  if (!row) return null;
+  const avl = Array.from(row.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong')));
+  if (avl) return avl;
+  const tabs = Array.from(row.querySelectorAll('p-tabmenu li[role="tab"] a'));
+  return tabs.find(el => requestedClass(el)) || null;
+}
+function classTab(row) {
+  if (!row) return null;
+  return Array.from(row.querySelectorAll('p-tabmenu li[role="tab"] a')).find(el => requestedClass(el)) || null;
 }
 async function selectAvailableTicket() {
   let rootElement = requestedRow();
-  if (!rootElement || !requestedClass(rootElement.querySelector(SELECTED_CLASS_TAB)) || !refreshTarget(rootElement)) return false;
+  if (!rootElement) return false;
+  const tab = classTab(rootElement);
+  if (tab) {
+    const li = tab.closest('li');
+    const active = li && (li.getAttribute('aria-selected') === 'true' || li.classList.contains('ui-state-active'));
+    if (!active && !li?.classList?.contains?.('ui-state-disabled')) { await humanClick(tab); await delay(300); }
+  }
+  const avlTarget = refreshTarget(rootElement);
+  if (!avlTarget) return false;
 
   // Select the first available date
-  const availableDateElement = refreshTarget(rootElement);
+  const availableDateElement = avlTarget && avlTarget.querySelector ? avlTarget : Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong')));
 
   if (availableDateElement) {
+    // Keep a handle to the exact date row clicked; re-validated inside the gate.
+    const chosenDateRow = availableDateElement;
     // Extract the date string from the first strong element
     const avlDate = availableDateElement.querySelector('strong')?.textContent || '';
     const availableSeatElement = availableDateElement.querySelector('.AVAILABLE');
@@ -936,7 +964,7 @@ async function selectAvailableTicket() {
         // that logged users out in PR #102 testing).
         const clicked = await bookingGate.run(async () => {
           if (!bookTicketButton.isConnected || rootElement !== requestedRow() || isLoaderVisible(LOADER) ||
-              !requestedClass(rootElement.querySelector(SELECTED_CLASS_TAB))) return false;
+              !chosenDateRow.isConnected || !requestedClass(chosenDateRow.querySelector('strong'))) return false;
           await humanClick(bookTicketButton); // Click on the book ticket button
           return true;
         });
