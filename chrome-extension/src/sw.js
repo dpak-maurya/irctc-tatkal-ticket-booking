@@ -1,6 +1,8 @@
 const STORAGE_KEY = 'tatkalTicketBookingFormData';
 const BOOKING_ALARM = 'tatkal-booking-warmup';
 const BOOKING_NOTIFICATION = 'tatkal-booking-notification';
+// End-of-run notifications (one per run); clicking one opens Booking History.
+const RESULT_NOTIFICATION = 'tatkal-booking-result';
 const IRCTC_URL = 'https://www.irctc.co.in/nget/train-search';
 const IST_OFFSET = '+05:30';
 
@@ -145,15 +147,63 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     type: 'basic',
     iconUrl: 'assets/icon-128.png',
     title: 'IRCTC automation started',
-    message: `Opening IRCTC for ${getJourneySummary(settings)}. Keep the captcha step ready.`,
+    message: `Opening IRCTC for ${getJourneySummary(settings)}. You'll get one more notification when the run ends.`,
     priority: 2,
   });
 
   await focusOrOpenIrctc();
 });
 
+// Opens the options page with Booking History showing; reuses an open one.
+const openBookingHistory = async () => {
+  const page = chrome.runtime.getURL('options.html');
+  const url = `${page}#history`;
+  const optionsTab = (await chrome.tabs.query({})).find((tab) => tab.url?.startsWith(page));
+  if (optionsTab?.id) {
+    await chrome.tabs.update(optionsTab.id, { url, active: true });
+    if (optionsTab.windowId) await chrome.windows.update(optionsTab.windowId, { focused: true });
+    return;
+  }
+  await chrome.tabs.create({ url, active: true });
+};
+
 chrome.notifications.onClicked.addListener((notificationId) => {
   if (notificationId === BOOKING_NOTIFICATION) {
     chrome.runtime.openOptionsPage();
+  } else if (notificationId.startsWith(RESULT_NOTIFICATION)) {
+    openBookingHistory();
+  }
+});
+
+// The content script on IRCTC's page can't draw a badge or a notification
+// itself, so it sends the run's status here. Nothing is shown on IRCTC's page.
+const CONTROL_BADGES = {
+  running: { text: 'RUN', color: '#1565c0' }, // the script is working
+  you: { text: 'YOU', color: '#2e7d32' }, // you have control
+  blocked: { text: 'BLK', color: '#c62828' }, // IRCTC's security refused the connection
+};
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  const tabId = sender.tab?.id;
+
+  if (message?.type === 'runControl' && tabId != null) {
+    const badge = CONTROL_BADGES[message.state];
+    if (badge) {
+      chrome.action.setBadgeBackgroundColor({ tabId, color: badge.color }).catch(() => {});
+      chrome.action.setBadgeText({ tabId, text: badge.text }).catch(() => {});
+    } else {
+      // Run over: back to the extension's own badge (TEST on test builds) or none.
+      chrome.action.setBadgeText({ tabId, text: null }).catch(() => {});
+    }
+  }
+
+  if (message?.type === 'runNotify' && message.title) {
+    chrome.notifications.create(`${RESULT_NOTIFICATION}-${Date.now()}`, {
+      type: 'basic',
+      iconUrl: 'assets/icon-128.png',
+      title: message.title,
+      message: message.message || '',
+      priority: 2,
+    });
   }
 });

@@ -1,5 +1,5 @@
 // components/Header.js
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import PropTypes from 'prop-types';
 import {
   Badge,
@@ -57,8 +57,17 @@ const Header = () => {
   const { openModal } = useModalContext();
   const isPhone = useMediaQuery((theme) => theme.breakpoints.down('sm'));
   const isNarrow = useMediaQuery((theme) => theme.breakpoints.down('lg'));
-  const [historyOpen, setHistoryOpen] = useState(false);
+  // The end-of-run notification opens options.html#history.
+  const [historyOpen, setHistoryOpen] = useState(() => window.location.hash === '#history');
   const runs = useBookingRuns();
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === '#history') setHistoryOpen(true);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const handleAutomationToggle = () => {
     if (!formData.automationStatus) {
@@ -159,7 +168,17 @@ const Header = () => {
           </Stack>
         </Stack>
       </Container>
-      <BookingHistoryDrawer open={historyOpen} onClose={() => setHistoryOpen(false)} runs={runs} />
+      <BookingHistoryDrawer
+        open={historyOpen}
+        onClose={() => {
+          setHistoryOpen(false);
+          // Clear #history so the next notification click opens it again.
+          if (window.location.hash === '#history') {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
+        }}
+        runs={runs}
+      />
     </Box>
   );
 };

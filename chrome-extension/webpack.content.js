@@ -1,6 +1,20 @@
 const path = require('path');
 const fs = require('fs-extra');
+const { execSync } = require('child_process');
+const webpack = require('webpack');
 const CopyWebpackPlugin = require("copy-webpack-plugin");
+
+// The commit this build comes from, "+" when there are uncommitted changes.
+// Recorded in every booking log so it is clear which code ran.
+function buildCommit() {
+  try {
+    const commit = execSync('git rev-parse --short HEAD', { cwd: __dirname }).toString().trim();
+    const dirty = execSync('git status --porcelain', { cwd: __dirname }).toString().trim() !== '';
+    return `${commit}${dirty ? '+' : ''}`;
+  } catch {
+    return '';
+  }
+}
 
 
 module.exports = {
@@ -30,6 +44,7 @@ module.exports = {
     ]
   },
   plugins: [
+    new webpack.DefinePlugin({ __BUILD_COMMIT__: JSON.stringify(buildCommit()) }),
     new CopyWebpackPlugin({
       patterns: [
         { from: "manifest.json", to: "." },  

@@ -7,7 +7,35 @@
  * details, passenger names, contact details and payment details never go in.
  */
 
+import { setControl, notify } from './extensionStatus';
+
 export const RUNS_KEY = 'bookingRuns';
+
+// Commit the content script was built from, stamped by webpack.content.js ("+"
+// when built with uncommitted changes), so a log shows exactly which code ran.
+/* global __BUILD_COMMIT__ */
+const BUILD_COMMIT = typeof __BUILD_COMMIT__ !== 'undefined' ? __BUILD_COMMIT__ : '';
+
+function buildVersion() {
+  const manifest = chrome.runtime?.getManifest?.() || {};
+  // Test builds already stamp version_name with the branch and commit.
+  const version = manifest.version_name || manifest.version || '';
+  const commit = BUILD_COMMIT.replace(/\+$/, '');
+  return commit && !version.includes(commit) ? `${version} · ${BUILD_COMMIT}` : version;
+}
+
+// Shown in the notification when a run ends.
+const END_TITLES = {
+  confirmed: 'Ticket booked: confirmed',
+  rac: 'Ticket booked: RAC',
+  waitlisted: 'Ticket booked: waitlisted',
+  booked: 'Ticket booked',
+  'failed-after-payment': 'Paid, but the booking failed',
+  'payment-failed': 'Payment failed',
+  unknown: 'Booking result not seen',
+  stopped: 'The script stopped',
+  failed: 'The run failed',
+};
 
 const MAX_RUNS = 10;
 const MAX_STEPS = 300;
@@ -50,8 +78,7 @@ export function startRun(plan) {
   run = {
     id: `run-${Date.now()}`,
     startedAt: Date.now(),
-    // Test builds stamp version_name with the branch and commit.
-    version: chrome.runtime?.getManifest?.().version_name || chrome.runtime?.getManifest?.().version || '',
+    version: buildVersion(),
     plan,
     stage: 'start',
     outcome: 'running',
@@ -59,6 +86,7 @@ export function startRun(plan) {
     marks: {},
     steps: [],
   };
+  setControl('running');
   return flushRun();
 }
 
@@ -113,5 +141,9 @@ export function endRun(outcome, reason = '') {
   run.outcome = outcome;
   run.reason = String(reason).slice(0, 300);
   run.endedAt = Date.now();
+  // One notification per run, when it ends; none along the way.
+  setControl('done');
+  const details = run.statuses && run.statuses.length ? run.statuses.join(', ') : run.reason;
+  notify(END_TITLES[outcome] || 'Run ended', details || 'Open Booking History for the steps.');
   return flushRun();
 }
