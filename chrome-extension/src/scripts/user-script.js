@@ -1,11 +1,15 @@
 import Logger from './logger';
 import extractTextFromImage from './ocr-reader';
+import { startRun, resumeLatestRun, logStep, markTime, setResult, endRun, flushRun, currentStage } from './bookingLog';
+import { watchIrctcResponses, recordMessage, failureSince, isBlocked, markBlocked } from './irctcResponses';
+import { setControl, notify } from './extensionStatus';
 
 
 let automationStatus = false;
 let username = '';
 let password = '';
-let targetTime ='09:59:53'
+let targetTime ='10:00:00'
+let searchSecondsBefore = 30;
 let passengerList = [];
 let infantList = [];
 let showInfant = false;
@@ -34,18 +38,29 @@ let preferredLanguage = 'English';
 
 const STORAGE_KEY = 'tatkalTicketBookingFormData';
 
-// How long a page gets to render its captcha before it is treated as captcha-less.
-const CAPTCHA_WAIT_TIME = 3000;
+// IRCTC hasn't shown a captcha for months, so look once and don't wait: a 3 s
+// wait here cost 3 s on the review page (23 Nov run). The prompt stays as a
+// fallback if a captcha is already on the page.
+const CAPTCHA_WAIT_TIME = 0;
 // The payment page mounts its tiles a moment after the component itself.
 const PAYMENT_OPTIONS_WAIT_TIME = 10000;
 // IRCTC opens its No Food confirmation straight after the checkbox is ticked.
 const NO_FOOD_DIALOG_WAIT_TIME = 2000;
+// Booking times are IST whatever the device's time zone.
+const IST_OFFSET_MS = 330 * 60 * 1000;
+// The first availability request leaves this long after the window opens, so
+// it reaches IRCTC just after the opening second (clocks agree within ~0.4 s).
+const OPENING_CLICK_DELAY_MS = 500;
+// Just after opening, check again sooner than the normal refresh interval.
+const FAST_REFRESH_WINDOW_MS = 15000;
+const FAST_REFRESH_MS = 2000;
 
 const defaultSettings = {
   automationStatus: false,
   username: '',
   password: '',
-  targetTime: '09:59:53',
+  targetTime: '10:00:00',
+  searchSecondsBefore: 30,
   passengerList: [],
   infantList: [],
   showInfant: false,
@@ -76,7 +91,7 @@ const defaultSettings = {
 
 var intervalId;
 let trainFoundAtPosition = -1;
-let isAvlEnquiryCompleted = false;
+let bookNowClickedAt = 0;
 let mutationCompletionCounter = 0;
 let copyPassengerNames = '';
 
@@ -116,6 +131,11 @@ let SELECTED_CLASS_TAB = 'p-tabmenu li[role="tab"][aria-selected="true"][aria-ex
 let BOOK_NOW_BUTTON = 'button.btnDefault.train_Search';
 let BUTTON_DISABLE_CLASS = 'disable-book';
 let LINK_INSERTED = '.link.ng-star-inserted';
+let LOADING_OVERLAY = 'div.my-loading';
+let IRCTC_TOAST = 'p-toast .ui-toast-message';
+let BOOKING_CONFIRMATION = 'app-booking-confirmation';
+let BOOKING_FAILED = 'app-booking-failed';
+let AVAILABILITY_ERROR = 'p-toast .ui-toast-detail, app-train-avl-enq div.col-xs-12:not(:has(*))';
 
 // POP UP
 let DIALOG_FROM = 'p-confirmdialog[key="tofrom"]';
@@ -207,6 +227,11 @@ const SELECTOR_VAR_MAP = {
   BOOK_NOW_BUTTON: (v) => { BOOK_NOW_BUTTON = v; },
   BUTTON_DISABLE_CLASS: (v) => { BUTTON_DISABLE_CLASS = v; },
   LINK_INSERTED: (v) => { LINK_INSERTED = v; },
+  LOADING_OVERLAY: (v) => { LOADING_OVERLAY = v; },
+  IRCTC_TOAST: (v) => { IRCTC_TOAST = v; },
+  BOOKING_CONFIRMATION: (v) => { BOOKING_CONFIRMATION = v; },
+  BOOKING_FAILED: (v) => { BOOKING_FAILED = v; },
+  AVAILABILITY_ERROR: (v) => { AVAILABILITY_ERROR = v; },
   DIALOG_FROM: (v) => { DIALOG_FROM = v; },
   DIALOG_ACCEPT: (v) => { DIALOG_ACCEPT = v; },
   DIALOG_COMPONENT: (v) => { DIALOG_COMPONENT = v; },
@@ -321,7 +346,7 @@ async function waitForElementToAppear(selector, timeoutMs = 0) {
         clearInterval(interval);
         resolve(false);
       }
-    }, 500);
+    }, 100);
   });
 }
 
@@ -615,9 +640,11 @@ async function login() {
     );
 
     if (captcha) {
+      logStep('login', 'info', 'Login captcha shown.');
       await fillLoginCaptcha(loginModal, captcha);
     } else {
       Logger.info('No captcha on the login form. Signing in directly.');
+      logStep('login', 'info', 'Signing in (no captcha).');
       await clickLoginSubmit(loginModal);
     }
   }
@@ -781,6 +808,8 @@ async function findRootTrain() {
 
   if (!trainHeadingElements || !trainHeadingElements.length) {
     Logger.warn('No Available Trains');
+    logStep('trainList', 'error', 'The search returned no trains.');
+    endRun('stopped', 'The search returned no trains.');
     return null;
   }
 
@@ -797,105 +826,152 @@ async function findRootTrain() {
 
   if (!rootElement) {
     Logger.warn('No train found for train number:', trainNumber);
+    logStep('trainList', 'error', `Train ${trainNumber} is not in the search results. Check the date and station codes.`);
+    endRun('stopped', `Train ${trainNumber} is not in the search results.`);
     return null;
   }
   return rootElement;
 }
-async function scrollToFoundTrainAndSelectClass() {
+// --- Train list: seat checks and Book Now ---------------------------------
 
-  let rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
+// Pauses between tries when IRCTC's server fails a step: "Unable to perform this
+// transaction" (HTTP 502/503/504) or "High Load". Growing pauses ease off a busy
+// server and keep the request count low; after the last one the script stops
+// asking and leaves the page to you.
+const RETRY_PAUSES_MS = [1000, 2000, 3000, 5000, 8000, 13000, 20000, 30000];
 
+// The browser marks your own clicks as trusted and the script's as not, so a
+// trusted click is how the script knows you have taken over.
+let lastUserClick = { at: 0, target: null };
+function isUserClick(event) {
+  return event.isTrusted;
+}
+function watchUserClicks() {
+  document.addEventListener('click', (event) => {
+    if (!isUserClick(event)) return;
+    lastUserClick = { at: Date.now(), target: event.target };
+    const button = event.target.closest?.(`${TRAIN_LIST_COMPONENT} ${BOOK_NOW_BUTTON}`);
+    if (button && textIncludes(button.textContent, 'Book Now')) {
+      bookNowClickedAt = Date.now();
+      markTime('bookNow');
+      logStep('bookNow', 'info', 'You clicked Book Now.');
+    }
+  }, true);
+}
+function userClickedSince(since, selector) {
+  const { at, target } = lastUserClick;
+  return at >= since && !!target?.closest?.(selector);
+}
+// On the train list: a class, a date, Refresh, Book Now or the search bar.
+// Scrolling or clicking empty space doesn't count.
+const TRAIN_LIST_CONTROLS = 'button, a, input, select, label, [role="tab"], p-dropdown, p-calendar, p-checkbox';
+function userTookOverTrainList(since) {
+  return userClickedSince(since, TRAIN_LIST_COMPONENT)
+    && !!lastUserClick.target.closest(`${TRAIN_LIST_CONTROLS}, ${AVAILABLE_CLASS}`);
+}
+
+// IRCTC's seat cells and class boxes share AVAILABLE_CLASS; a seat cell is
+// headed by its date ("Wed, 25 Nov").
+const DATE_HEADING = /^[A-Za-z]{3},\s*(\d{1,2})\s+([A-Za-z]{3})/;
+function cellHeading(cell) {
+  return (cell.querySelector('strong')?.textContent || '').trim();
+}
+function hasSeatCells(rootElement) {
+  return Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS)).some((cell) => DATE_HEADING.test(cellHeading(cell)));
+}
+function findDateCell(rootElement) {
+  const [day, month] = dateString.split('/');
+  return Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS)).find((cell) => {
+    const match = cellHeading(cell).match(DATE_HEADING);
+    return match && match[1].padStart(2, '0') === day && monthToNumber(match[2]) === month;
+  }) || null;
+}
+// Classes read like "Sleeper (SL)": match the code in brackets first, since a
+// plain "contains" also finds "EC" in "Economy".
+function findByClassName(elements, getName) {
+  const list = Array.from(elements);
+  const code = `(${accommodationClass.trim().toUpperCase()})`;
+  return list.find((element) => getName(element).toUpperCase().includes(code))
+    || list.find((element) => textIncludes(getName(element), accommodationClass))
+    || null;
+}
+function findClassBox(rootElement) {
+  const boxes = Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS))
+    .filter((box) => cellHeading(box) && !DATE_HEADING.test(cellHeading(box)));
+  return findByClassName(boxes, cellHeading);
+}
+// What to click for another seat check: the open class tab once IRCTC shows
+// seats; before that (e.g. the first check failed) the class box itself, as
+// the first check did. The old code only knew the tab, so after a failed first
+// check it "checked again" without clicking anything (23 Nov, 11:00).
+function findRecheckTarget(rootElement) {
+  return rootElement.querySelector(SELECTED_CLASS_TAB)
+    || findByClassName(rootElement.querySelectorAll('p-tabmenu li[role="tab"] a'), (tab) => tab.textContent)
+    || findClassBox(rootElement);
+}
+function findEnabledBookNow(rootElement) {
+  const button = rootElement.querySelector(BOOK_NOW_BUTTON);
+  return button && !button.classList.contains(BUTTON_DISABLE_CLASS) ? button : null;
+}
+
+async function scrollToFoundTrainAndSelectClass(rootElement, since) {
   await scrollToElement(rootElement);
 
-  const availableClasses = rootElement.querySelectorAll(AVAILABLE_CLASS);
-  if (!availableClasses || !availableClasses.length) {
+  if (!rootElement.querySelectorAll(AVAILABLE_CLASS).length) {
     Logger.warn('No available classes found.');
-    return;
+    logStep('trainList', 'error', 'No classes shown for the train.');
+    endRun('stopped', 'No classes shown for the train.');
+    return 'stopped';
   }
   await delay(500);
-  let selectedClass = null;
-  for (let availableClass of availableClasses) {
-    const classNameElement = availableClass.querySelector('strong');
-    if (!classNameElement) continue;
-    const classText = classNameElement.textContent;
-    if (textIncludes(classText, accommodationClass)) {
-      selectedClass = availableClass;
-      break;
-    }
-  }
-
+  const selectedClass = findClassBox(rootElement);
   if (!selectedClass) {
     Logger.warn('No matching accommodation class found:', accommodationClass);
-    return;
+    logStep('trainList', 'error', `Class ${accommodationClass} is not offered on this train.`);
+    endRun('stopped', `Class ${accommodationClass} is not offered on this train.`);
+    return 'stopped';
   }
-  
+
   await delay(200);
+  const stop = await waitForOpening(() => (isBlocked() ? 'blocked' : userTookOverTrainList(since) ? 'you' : null));
+  if (stop) return stop;
   await humanClick(selectedClass);
-
-  Logger.info(
-    'Selected train number:',
-    trainNumber,
-    ', and accommodation class:',
-    accommodationClass
-  );
+  markTime('firstCheck');
+  logStep('trainList', 'info', shouldUseTimedSearch()
+    ? `First seat check sent ${Date.now() - getOpeningTimeMs()} ms after booking opened.`
+    : 'First seat check sent.');
+  Logger.info('Selected train number:', trainNumber, ', and accommodation class:', accommodationClass);
+  return 'clicked';
 }
-// refresh the train by clicking selected open class tab
-async function refreshTrain() {
-  try {
-    const rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
-    const selectedTab = rootElement.querySelector(SELECTED_CLASS_TAB);
-    await delay(100);
-    if (selectedTab) {
-      await humanClick(selectedTab);
-    } else {
-      Logger.warn('Selected accommodation tab not found.');
-    }
-  } catch (error) {
-    Logger.error('An error occurred while refreshing the train:', error);
-  }
+// IRCTC answers availability from a shared copy that it keeps for 30 minutes,
+// and prints its age as "Updated ... ago". A reply computed for this request
+// carries no age. Logged so a run shows when the data really changed.
+function logAvailability(rootElement) {
+  const cells = Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS))
+    .filter((cell) => DATE_HEADING.test(cellHeading(cell)))
+    .map((cell) => Array.from(cell.children, (part) => part.textContent.trim()).join(' '));
+  const age = rootElement.textContent.match(/Updated\s+(.+?)\s+ago/);
+  Logger.info('Availability:', cells.join(' ; '), '| data age:', age ? age[1] : 'fresh');
+  logStep('trainList', 'info', `Seat check: ${cells.join(' ; ')} | data age: ${age ? age[1] : 'fresh'}`);
 }
-async function selectAvailableTicket() {
-  let rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
-
-  // Select the first available date
-  const availableDateElement = rootElement.querySelector(AVAILABLE_CLASS);
-
-  if (availableDateElement) {
-    // Extract the date string from the first strong element
-    const avlDate = availableDateElement.querySelector('strong').textContent;
-    const availableSeatElement = availableDateElement.querySelector('.AVAILABLE');
-
-    if (!availableSeatElement && confirmberths) {
-      Logger.warn('Confirm Births Seat are not available.');
-      alert('Confirm Births Seat are not available.');
-      return false;
-    }
-    // Parse the date string to extract day and month
-    const [day, month] = avlDate.split(', ')[1].split(' ');
-    const [tday,tmonth,_]= dateString.split('/');
-
-    // Check if the formatted date matches the desired date '25/04'
-    if (day === tday && monthToNumber(month)===tmonth) {
-      await humanClick(availableDateElement); // Click on the available date
-      await delay(100); // Adjust the delay as needed
-
-      // Check if the book ticket button is available
-      const bookTicketButton = rootElement.querySelector(BOOK_NOW_BUTTON);
-      if (bookTicketButton && !bookTicketButton.classList.contains(BUTTON_DISABLE_CLASS)) {
-        await humanClick(bookTicketButton); // Click on the book ticket button
-        return true; // Indicate that the ticket is selected
-      }
-    }
-  }
-  return false; // Indicate that the ticket selection failed
+// Text of the error IRCTC shows when an availability request fails, if any.
+// The newest one: an older message can still be on screen.
+function findAvailabilityError(rootElement) {
+  const shown = Array.from(document.querySelectorAll(AVAILABILITY_ERROR)).filter((element) =>
+    isElementVisible(element) && element.textContent.trim() &&
+    (rootElement.contains(element) || element.closest('p-toast'))).pop();
+  return shown ? shown.textContent.trim().replace(/\s+/g, ' ') : '';
 }
-// Create a new MutationObserver
-const observer = new MutationObserver((mutationsList, observer) => {
-  // Check if any mutations occurred
+// Asking again helps with a busy server. It cannot help with a wrong date or
+// quota, and it makes things worse while the IP is blocked ("Client IP").
+function isWorthRetrying(errorText) {
+  if (/client ip/i.test(errorText)) return false;
+  return /high load|retry|try again|unable to|temporar|busy|timed? ?out|unavailable|technical/i.test(errorText);
+}
+// Counts IRCTC's replies: it re-renders the class links when an answer lands.
+const observer = new MutationObserver((mutationsList) => {
   for (let mutation of mutationsList) {
-    // Check if nodes were added 
     if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-      // Iterate over added nodes
       for (let node of mutation.addedNodes) {
         // Check if node matches the selector. Text and comment nodes (Angular
         // adds comment anchors) have no matches(), so skip anything but elements.
@@ -908,61 +984,243 @@ const observer = new MutationObserver((mutationsList, observer) => {
   }
 });
 
-async function bookTicket() {
-  const startTime = new Date(); // Record the start time
-  await findRootTrain();
-
-  // No train found;
-  if (trainFoundAtPosition === -1) return;
-  let rootElement =
-  document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
-  // Start observing mutations on the parent element
-  observer.observe(rootElement, { childList: true, subtree: true });
-  
-  await scrollToFoundTrainAndSelectClass();
-
-  await delay(1000);
-
-  while (!isAvlEnquiryCompleted) {
-    // Check if any new mutations occurred since the last refresh
-    if (mutationCompletionCounter > 0) {
-        try {
-            const ticketSelected = await selectAvailableTicket();
-            if (ticketSelected) {
-                isAvlEnquiryCompleted = true;
-                return;
-            } else {
-                // If ticket selection failed, reset the completion flag
-                isAvlEnquiryCompleted = false;
-                // Reset the counters
-                mutationCompletionCounter = 0;
-                await refreshTrain(); // Refresh the train
-            }
-        } catch (error) {
-            // Handle any errors that occur during ticket selection or train refresh
-            Logger.error("An error occurred:", error);
-            // Optionally, you can choose to break the loop or handle the error differently
-        }
-    }
-    await delay(refreshTime); // Adjust the delay as needed
+function giveUp(stage, step, reason, tries) {
+  logStep(stage, 'error', `${step} kept failing (${reason}); the script stopped after ${tries} tries. ` +
+    'Carry on by hand if you like: the script picks up on the next page.');
+  setControl('you');
+  notify(`IRCTC kept failing: ${step}`,
+    `Stopped after ${tries} tries (${reason}). Carry on by hand if you like; the script picks up on the next page.`);
+  return 'gave-up';
+}
+function leaveStepToYou(stage, step) {
+  logStep(stage, 'info', `You took over at ${step}: the script stops here and picks up on the next page.`);
+  setControl('you');
+  return 'you';
 }
 
-  // Proceed with booking the ticket
-  const endTime = new Date(); // Record the end time
-  Logger.info(
-    'Search Train and Select Class Page Time taken:',
-    endTime - startTime,
-    'ms'
-  );
-  Logger.info(endTime);
+// Click a step's button and wait for IRCTC's next page. If IRCTC fails the step
+// ("Unable to perform this transaction" or "High Load"), click again after a
+// growing pause, a few times at most. Never while IRCTC is still working on it,
+// once it blocks the connection, or after you click the step yourself.
+// Returns 'done' | 'you' | 'blocked' | 'gave-up' | 'ended'.
+async function runStep({ stage, step, click, isDone, userTookOver }) {
+  for (let tries = 1; ; tries++) {
+    // A page can still open while blocked (a reply to a request sent before
+    // the block): its step waits for you, since any click would be refused.
+    if (isBlocked()) {
+      logStep(stage, 'warn', `${step}: IRCTC is still blocking this connection, so the script leaves this step to you.`);
+      return 'blocked';
+    }
+    const clickedAt = Date.now();
+    const clicked = await click(tries);
+    if (clicked !== true) {
+      if (clicked !== 'explained') logStep(stage, 'warn', `${step}: the button isn't there to click; leaving this step to you.`);
+      setControl('you');
+      return 'you';
+    }
+
+    const outcome = await waitForCondition(() => {
+      if (isDone()) return 'done';
+      if (isBlocked()) return 'blocked';
+      if (location.pathname.endsWith('/error')) return 'ended';
+      if (userTookOver(clickedAt)) return 'you';
+      if (isElementVisible(document.querySelector(LOADING_OVERLAY))) return null;
+      return failureSince(step, clickedAt) ? 'failed' : null;
+    }, Infinity, 100);
+    if (outcome === 'you') return leaveStepToYou(stage, step);
+    if (outcome !== 'failed') return outcome;
+
+    const reason = failureSince(step, clickedAt);
+    if (tries > RETRY_PAUSES_MS.length) return giveUp(stage, step, reason, tries);
+    const pause = RETRY_PAUSES_MS[tries - 1];
+    logStep(stage, 'warn', `${step} failed (${reason}); trying again in ${pause / 1000} s (retry ${tries} of ${RETRY_PAUSES_MS.length}).`);
+    const stopped = () => (isDone() && 'done') || (isBlocked() && 'blocked') || (userTookOver(clickedAt) && 'you') || null;
+    const interrupted = await waitForCondition(stopped, pause, 100)
+      // and never click while IRCTC is still working on something
+      || await waitForCondition(() => stopped() || (irctcBusy() ? null : 'idle'), Infinity, 100);
+    if (interrupted === 'you') return leaveStepToYou(stage, step);
+    if (interrupted !== 'idle') return interrupted;
+  }
+}
+
+// IRCTC covers the page with its loader while a request is out. A person can't
+// click anything then, and the script doesn't either: it would send the same
+// request twice (the simulator caught a date clicked again while IRCTC was
+// still fetching its fare).
+function irctcBusy() {
+  return isElementVisible(document.querySelector(LOADING_OVERLAY));
+}
+// Pick the journey date and wait for IRCTC to turn Book Now on (it needs that
+// date's fare first): 1.5 s, or longer while IRCTC is still fetching the fare.
+// Null if it stays off, or the page is no longer the script's.
+async function selectDateForBookNow(rootElement, dateCell, since) {
+  await humanClick(dateCell);
+  const clickedAt = Date.now();
+  const result = await waitForCondition(() => {
+    if (isBlocked() || userTookOverTrainList(since)) return 'stop';
+    const button = findEnabledBookNow(rootElement);
+    if (button) return button;
+    return Date.now() - clickedAt > 1500 && !irctcBusy() ? 'off' : null;
+  }, Infinity, 50);
+  return result === 'stop' || result === 'off' ? null : result;
+}
+async function clickBookNow(rootElement, since) {
+  let button = findEnabledBookNow(rootElement);
+  if (!button) {
+    // After a failed Book Now IRCTC may switch it off: pick the date again.
+    const dateCell = findDateCell(rootElement);
+    button = dateCell ? await selectDateForBookNow(rootElement, dateCell, since) : null;
+  }
+  if (!button) return false;
+  await humanClick(button);
+  bookNowClickedAt = Date.now();
+  markTime('bookNow');
+  logStep('bookNow', 'info', 'Book Now clicked.');
+  if (autoProcessPopup) await closePopupToProceed();
+  return true;
+}
+// Returns 'done' | 'you' | 'blocked' | 'gave-up' | 'ended' from Book Now, or
+// 'not-ready' (Book Now stayed off) / 'no-seats' (nothing to book yet).
+let warnedNoConfirmSeats = false;
+// Book Now can't turn on for these ("#" = booking not open yet), so clicking
+// the date would only add a request.
+const NOT_BOOKABLE = /REGRET|NOT AVAILABLE|DEPARTED|CANCELLED|#/i;
+async function tryBookNow(rootElement, since) {
+  const dateCell = findDateCell(rootElement);
+  if (!dateCell) return 'no-seats';
+  if (NOT_BOOKABLE.test(dateCell.textContent.replace(cellHeading(dateCell), ''))) return 'no-seats';
+  if (!dateCell.querySelector('.AVAILABLE') && confirmberths) {
+    if (!warnedNoConfirmSeats) {
+      warnedNoConfirmSeats = true;
+      logStep('trainList', 'warn', 'Only waitlist or RAC is showing and "Book only if confirm berths" is on: the script keeps checking for available seats.');
+    }
+    return 'no-seats';
+  }
+  if (!(await selectDateForBookNow(rootElement, dateCell, since))) return 'not-ready';
+
+  return runStep({
+    stage: 'bookNow',
+    step: 'Book Now',
+    click: () => clickBookNow(rootElement, since),
+    isDone: () => !!document.querySelector(PASSENGER_APP_COMPONENT),
+    userTookOver: (clickedAt) => userTookOverTrainList(Math.max(clickedAt, since)),
+  });
+}
+
+// Seat checks on the train list, then Book Now. Returns:
+//   'done'     Book Now went through: the passenger page is open
+//   'you'      you clicked on the train list, so the page is yours
+//   'blocked'  IRCTC's security refused the connection
+//   'gave-up'  IRCTC kept failing, so the script stopped asking
+//   'ended'    IRCTC ended the session
+//   'stopped'  nothing to book: no train or class, or IRCTC refused the journey
+// In every case but 'stopped' and 'ended' the run picks up on the passenger page.
+async function bookTicket() {
+  const since = Date.now();
+  await findRootTrain();
+  if (trainFoundAtPosition === -1) return 'stopped';
+
+  const rootElement = document.querySelectorAll(TRAIN_COMPONENT)[trainFoundAtPosition];
+  mutationCompletionCounter = 0;
+  observer.observe(rootElement, { childList: true, subtree: true });
+  try {
+    const first = await scrollToFoundTrainAndSelectClass(rootElement, since);
+    if (first !== 'clicked') return handTrainListOver(first);
+    return await checkSeatsUntilBooked(rootElement, since);
+  } finally {
+    observer.disconnect();
+    Logger.info('Train list step took', Date.now() - since, 'ms');
+  }
+}
+function handTrainListOver(reason) {
+  if (reason === 'you') {
+    logStep('trainList', 'info', 'You took over on the train list: the script stopped checking and will fill passengers when the passenger page opens.');
+    setControl('you');
+  } else if (reason === 'moved') {
+    logStep('trainList', 'info', 'The train list changed on screen, so the script stopped checking; it picks up on the passenger page.');
+    setControl('you');
+    return 'you';
+  }
+  // 'blocked' and 'gave-up' were logged and notified where they happened.
+  return reason;
+}
+async function checkSeatsUntilBooked(rootElement, since) {
+  const handOver = () => (isBlocked() ? 'blocked'
+    : userTookOverTrainList(since) ? 'you'
+    : !document.contains(rootElement) ? 'moved'
+    : null);
+  const waitUntilTime = (time) => waitForCondition(() => handOver() || Date.now() >= time, Infinity, 100);
+  let lastCheckAt = Date.now();
+  let failedChecks = 0;
+
+  for (;;) {
+    // Act on IRCTC's reply as soon as it lands (checked every 100 ms). No reply
+    // and no loader means the check failed. Checks sent to IRCTC stay at least
+    // the refresh interval apart; failed ones back off further.
+    const event = await waitForCondition(() => handOver()
+      || (mutationCompletionCounter > 0 ? 'reply' : null)
+      || (Date.now() - lastCheckAt > 1000 && !isElementVisible(document.querySelector(LOADING_OVERLAY)) ? 'no-reply' : null),
+    Infinity, 100);
+    if (event !== 'reply' && event !== 'no-reply') return handTrainListOver(event);
+    mutationCompletionCounter = 0;
+
+    let failure = '';
+    if (event === 'reply' && hasSeatCells(rootElement)) {
+      logStep('trainList', 'info', `IRCTC replied ${((Date.now() - lastCheckAt) / 1000).toFixed(1)} s after the seat check.`);
+      logAvailability(rootElement);
+      const result = await tryBookNow(rootElement, since);
+      if (result !== 'not-ready' && result !== 'no-seats') return result === 'done' ? 'done' : handTrainListOver(result);
+      // Book Now stayed off: if IRCTC failed the date's fare, that counts as a
+      // failed check. Its message lands a moment after the reply, so wait for it.
+      if (result === 'not-ready') await delay(400);
+      failure = result === 'not-ready' ? failureSince('Seat check', lastCheckAt) : '';
+      if (!failure) {
+        failedChecks = 0;
+        await waitUntilTime(lastCheckAt + getRefreshDelay());
+      }
+    } else {
+      const shown = findAvailabilityError(rootElement);
+      if (shown && !isWorthRetrying(shown) && !/client ip/i.test(shown)) {
+        Logger.error('IRCTC rejected the availability request:', shown);
+        logStep('trainList', 'error', `Stopped: IRCTC says "${shown}"`);
+        endRun('stopped', shown);
+        return 'stopped';
+      }
+      failure = shown || failureSince('Seat check', lastCheckAt) || (event === 'reply' ? 'no seats in the reply' : 'no answer');
+    }
+
+    if (failure) {
+      if (/client ip/i.test(failure)) markBlocked(`"${failure}"`);
+      if (isBlocked()) return handTrainListOver('blocked');
+      failedChecks += 1;
+      if (failedChecks > RETRY_PAUSES_MS.length) return giveUp('trainList', 'Seat check', failure, failedChecks);
+      const pause = RETRY_PAUSES_MS[failedChecks - 1];
+      Logger.warn('Seat check failed:', failure);
+      logStep('trainList', 'warn', `Seat check failed (${failure}); checking again in ${pause / 1000} s (retry ${failedChecks} of ${RETRY_PAUSES_MS.length}).`);
+      await waitUntilTime(Date.now() + pause);
+    }
+
+    const ready = await waitForCondition(() => handOver() || (irctcBusy() ? null : 'idle'), Infinity, 100);
+    if (ready !== 'idle') return handTrainListOver(ready);
+    const target = findRecheckTarget(rootElement);
+    if (!target) return giveUp('trainList', 'Seat check', 'neither the class tab nor the class box is on the page', failedChecks + 1);
+    await humanClick(target);
+    lastCheckAt = Date.now();
+  }
 }
 // Function to check for the presence of the popup and close it if it exists
 async function closePopupToProceed() {
-  let popup = document.querySelector(DIALOG_FROM);
-  
-  if (popup) {
-    await humanClick(document.querySelector(DIALOG_ACCEPT));
+  // The dialog element is always in the page; only its visible Yes button
+  // means IRCTC is asking. It opens a moment after Book Now is clicked.
+  const acceptButton = await waitForCondition(() => {
+    const button = document.querySelector(`${DIALOG_FROM} ${DIALOG_ACCEPT}`);
+    return isElementVisible(button) ? button : null;
+  }, 2000, 100);
+
+  if (acceptButton) {
+    await humanClick(acceptButton);
     Logger.info('Popup closed.');
+    logStep('bookNow', 'info', 'Station confirmation accepted.');
   } else {
     Logger.info('Popup not found.');
   }
@@ -1196,6 +1454,7 @@ async function addMobileNumber() {
     Logger.info('Mobile number set:', pMobileNumber);
   } else {
     Logger.error('Invalid mobile number:', pMobileNumber);
+    logStep('passenger', 'warn', 'Mobile number missing or not 10 digits; IRCTC keeps the account number.');
   }
 }
 function allPassengersWantNoFood() {
@@ -1315,123 +1574,73 @@ async function addPassengerInputAndContinue() {
   // MANDATORY HUMAN PAUSE
   await delay(100);
 
-  // Find the "Continue" button
-  var continueButton = document.querySelector(PASSENGER_SUBMIT_BUTTON);
-  // Check if the button exists
-  if (continueButton) {
-    continueButton.focus();
-    // Simulate a click on the button
-    await humanClick(continueButton);
-  } else {
+  Logger.info('Add Passenger Input Page Time taken:', new Date() - startTime, 'ms');
+
+  // IRCTC holds Continue until its minimum time after Book Now (45 s for us so
+  // far), then sends it by itself: one click is enough, and more clicks during
+  // the hold only show an error. The script clicks again only after IRCTC's
+  // reply to Continue failed.
+  return runStep({
+    stage: 'passenger',
+    step: 'Continue',
+    click: clickPassengerContinue,
+    isDone: () => !!document.querySelector(REVIEW_COMPONENT),
+    userTookOver: (since) => userClickedSince(since, PASSENGER_SUBMIT_BUTTON),
+  });
+}
+async function clickPassengerContinue(tries) {
+  const continueButton = document.querySelector(PASSENGER_SUBMIT_BUTTON);
+  if (!continueButton) {
     Logger.info('Continue button not found.');
+    logStep('passenger', 'error', 'Continue button not found on the passenger page.');
+    return 'explained';
   }
-   // Proceed with booking the ticket
-   const endTime = new Date(); // Record the end time
-   Logger.info(
-     'Add Passenger Input Page Time taken:',
-     endTime - startTime,
-     'ms'
-   );
-   Logger.info(endTime);
+  continueButton.focus();
+  await humanClick(continueButton);
+  markTime('passengerContinue');
+  logStep('passenger', 'info', tries === 1
+    ? 'Continue clicked. IRCTC holds it until its minimum time after Book Now.'
+    : 'Continue clicked again.');
+  return true;
 }
 
-// async function handleCaptchaAndContinue() {
-//   await waitForElementToAppear(REVIEW_CAPTCHA_IMAGE);
-//   // Find the captcha input element
-//   var captchaInput = document.getElementById(REVIEW_CAPTCHA_INPUT);
-
-//   // Scroll the captcha input field into view smoothly
-//   if (captchaInput) {
-//     await scrollToElement(captchaInput);
-//   }
-//   delay(100);
-//   // Prompt the user to enter the captcha value
-//   var trainHeader = document.querySelector(REVIEW_TRAIN_HEADER);
-//   var available = trainHeader.querySelector(REVIEW_AVAILABLE);
-//   var waitingList = trainHeader.querySelector(REVIEW_WAITING);
-//   var seatsAvailable = (available || waitingList)?.textContent;
-//   var captchaValue = prompt(
-//     'Current Seats Status: ' + seatsAvailable + '\nPlease enter the Captcha:'
-//   );
-
-//   // Fill the captcha input field with the provided value
-//   if (captchaInput && captchaValue) {
-//     await simulateTyping(captchaInput, captchaValue);
-//     await delay(50);
-//   }
-
-//   // Find the "Continue" button
-//   var continueButton = document.querySelector(REVIEW_SUBMIT_BUTTON);
-
-//   // Click the "Continue" button
-//   if (continueButton) {
-//     await continueButton.click();
-//   }
-// }
 async function clickReviewContinue() {
   const continueButton = document.querySelector(REVIEW_SUBMIT_BUTTON);
 
-  if (continueButton) {
-    await humanClick(continueButton);
-  } else {
+  if (!continueButton) {
     Logger.warn('Continue button not found on the review page.');
+    logStep('review', 'error', 'Continue button not found on the review page.');
+    return 'explained';
   }
+
+  // On trains with Aadhaar OTP, IRCTC keeps Continue disabled until the OTP is
+  // entered. Clicking it would only waste a request; leave it to the user.
+  if (continueButton.disabled || continueButton.classList.contains(BUTTON_DISABLE_CLASS)) {
+    Logger.warn('Review page is waiting for the Aadhaar OTP: generate it, enter it, then press Continue.');
+    logStep('review', 'warn', 'Waiting for Aadhaar OTP: generate it, enter it, then press Continue.');
+    continueButton.scrollIntoView({ block: 'center' });
+    return 'explained';
+  }
+
+  await humanClick(continueButton);
+  markTime('reviewContinue');
+  logStep('review', 'info', 'Continue clicked.');
+  return true;
 }
 
-async function handleCaptchaAndContinue() {
-  // A missing review captcha is normal now; waiting for it used to stall the run
-  // one click short of payment (issue #94).
-  const captcha = await waitForUsableCaptcha(
-    () => document.querySelector(REVIEW_CAPTCHA_IMAGE),
-    () => document.getElementById(REVIEW_CAPTCHA_INPUT)
-  );
-
-  if (!captcha) {
-    Logger.info('No captcha on the review page. Continuing to payment.');
-    await clickReviewContinue();
-    return;
-  }
-
-  const captchaImage = captcha.image;
-  const captchaInput = captcha.input;
-
-  // Scroll the captcha input field into view smoothly
-  await scrollToElement(captchaInput);
-
-  await delay(100);
-
-  // Check if autoSolveCaptcha is enabled
-  if (autoSolveCaptcha) {
-    // Extract text from captcha image using OCR
-    let captchaText = await extractTextFromImage(captchaImage.src);
-    Logger.info("Review Captcha text:",captchaText);
-
-    // Fill the captcha input field with the extracted value
-    await simulateTyping(captchaInput, captchaText);
-    await delay(50);
-
-    // Check if autoSubmitCaptcha is enabled
-    if (autoSubmitCaptcha) {
-      await clickReviewContinue();
-    }
-  } else {
-    // Prompt the user to enter the captcha value
-    var trainHeader = document.querySelector(REVIEW_TRAIN_HEADER);
-    var available = trainHeader.querySelector(REVIEW_AVAILABLE);
-    var waitingList = trainHeader.querySelector(REVIEW_WAITING);
-    var seatsAvailable = (available || waitingList)?.textContent;
-
-    var captchaValue = prompt(
-      'Current Seats Status: ' + seatsAvailable + '\nPlease enter the Captcha:'
-    );
-
-    // Fill the captcha input field with the provided value
-    if (captchaValue) {
-      await simulateTyping(captchaInput, captchaValue);
-      await delay(50);
-      await clickReviewContinue();
-    }
-  }
+// IRCTC hasn't shown a review captcha for months: let the page settle for half a
+// second, then click Continue. (Waiting 3 s for a captcha cost 3 s on 23 Nov.)
+// On Aadhaar OTP trains Continue stays disabled and clickReviewContinue leaves
+// it to the user.
+async function continueFromReview() {
+  await delay(500);
+  return runStep({
+    stage: 'review',
+    step: 'Review Continue',
+    click: clickReviewContinue,
+    isDone: () => !!document.querySelector(PAYMENT_COMPONENT),
+    userTookOver: (since) => userClickedSince(since, REVIEW_SUBMIT_BUTTON),
+  });
 }
 async function selectPaymentMethod() {
   // The tiles mount a moment after app-payment-options itself, so querying
@@ -1451,12 +1660,14 @@ async function selectPaymentMethod() {
         // Click on the element
         await humanClick(element);
         Logger.info('Clicked on :', paymentMethod);
+        logStep('payment', 'info', `Payment method selected: ${paymentMethod}.`);
         return; // Exit the loop after clicking the element
       }
     }
   } else {
     Logger.info('No elements found with the specified classes.');
   }
+  logStep('payment', 'warn', `Payment method "${paymentMethod}" not found on the payment page.`);
 }
 async function selectPaymentProvider() {
   // The provider list only renders after a payment method has been picked.
@@ -1475,11 +1686,13 @@ async function selectPaymentProvider() {
         // Simulate a click on the element
         await humanClick(element);
         Logger.info('Selected text:', element.textContent);
+        logStep('payment', 'info', `Payment provider selected: ${paymentProvider}.`);
         return; // Exit the loop after selecting the text
       }
     }
   }
   Logger.info("No text found containing",paymentProvider);
+  logStep('payment', 'warn', `Payment provider "${paymentProvider}" not found on the payment page.`);
 }
 async function clickPayButton() {
   // Find the button with the class "btn-primary" and "ng-star-inserted"
@@ -1487,11 +1700,16 @@ async function clickPayButton() {
 
   // Check if the button exists and its text content contains "Pay"
   if (button && textIncludes(button.textContent, PAY_BUTTON_TEXT)) {
+    // The page leaves for the payment gateway, so save the history first.
+    markTime('payClicked');
+    logStep('payment', 'info', 'Pay & Book clicked.');
+    await flushRun();
     // Simulate a click on the button
     await humanClick(button);
     Logger.info('Clicked on button:', button.textContent);
   } else {
     Logger.info("No button found containing 'Pay'.");
+    logStep('payment', 'warn', 'Pay & Book button not found.');
   }
 }
 
@@ -1510,23 +1728,71 @@ async function clickEwalletConfirmButton() {
     if (confirmButton) {
       await humanClick(confirmButton);
       Logger.info('Clicked on eWallet confirm button.');
+      logStep('payment', 'info', 'eWallet CONFIRM clicked.');
     } else {
       Logger.info('eWallet confirm button not found.');
+      logStep('payment', 'warn', 'eWallet CONFIRM button not found: confirm the payment yourself.');
     }
   } else {
     Logger.info('eWallet component not found.');
+    logStep('payment', 'warn', 'eWallet page not found: confirm the payment yourself.');
   }
 }
-
-function hasReachedTargetTime(currentTimeString, targetTimeString) {
-  const [currentHour, currentMinute, currentSecond] = currentTimeString.split(':').map(Number);
-  const [targetHour, targetMinute, targetSecond] = targetTimeString.split(':').map(Number);
-
-  return currentHour > targetHour ||
-    (currentHour === targetHour && currentMinute > targetMinute) ||
-    (currentHour === targetHour && currentMinute === targetMinute && currentSecond >= targetSecond);
+// After Pay & Book with IRCTC eWallet, IRCTC asks to confirm the debit. Wait for
+// that page (or a result, if IRCTC skips it), but not forever.
+async function confirmEwalletPayment() {
+  const shown = await waitForCondition(() => (document.querySelector(EWALLET_COMPONENT) ? 'ewallet' : shownBookingResult(false)), 60000, 100);
+  if (shown === 'ewallet') await clickEwalletConfirmButton();
+  else if (!shown) logStep('payment', 'warn', "IRCTC's eWallet confirmation didn't open within 60 s: confirm the payment yourself if IRCTC asks.");
 }
-function waitForTargetTime(targetTimeString) {
+
+// IRCTC opens bookings by its server clock. In tests the device clock (NTP)
+// matched IRCTC's servers within 0.1 s, while the header clock ran ~7 s fast:
+// it is the device clock plus an offset the page estimates once after loading.
+function getIstTimeString() {
+  return new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(11, 19);
+}
+function logPageClockOffset() {
+  const timeMatch = document.querySelector(CURRENT_TIME)?.textContent.match(/\[(\d+:\d+:\d+)\]/);
+  if (!timeMatch) return;
+
+  const toSeconds = (time) => time.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  Logger.info('IRCTC page clock minus device clock (s):', toSeconds(timeMatch[1]) - toSeconds(getIstTimeString()));
+}
+// Booking windows open on a whole minute (08:00, 10:00, 11:00). Settings saved
+// by older versions held a time a few seconds earlier, e.g. 09:59:53, so round
+// up to the minute.
+function getOpeningTimeMs() {
+  const istDate = new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10);
+  const opening = Date.parse(`${istDate}T${targetTime}+05:30`);
+  return Math.ceil(opening / 60000) * 60000;
+}
+// The search carries no availability and is not tied to the opening, so it runs
+// ahead of the rush. Only the class click below waits for the opening second:
+// any earlier, IRCTC just answers "not yet started".
+// Returns what `shouldStop` reported if it ended the wait (you took over, or a
+// block), else null.
+async function waitForOpening(shouldStop = () => null) {
+  if (!shouldUseTimedSearch()) return null;
+
+  const openAt = getOpeningTimeMs() + OPENING_CLICK_DELAY_MS;
+  const wait = openAt - Date.now();
+  if (wait <= 0) return null;
+
+  Logger.info('Waiting', (wait / 1000).toFixed(1), 's for booking to open before checking availability.');
+  logStep('trainList', 'info', `Waiting ${(wait / 1000).toFixed(1)} s on the train list for booking to open.`);
+  // Watch for a takeover while waiting, then land on the exact moment.
+  const stop = await waitForCondition(() => shouldStop() || (Date.now() >= openAt - 100 ? 'open' : null), Infinity, 100);
+  if (stop !== 'open') return stop;
+  await delay(Math.max(0, openAt - Date.now()));
+  return shouldStop();
+}
+function getRefreshDelay() {
+  const sinceOpening = Date.now() - getOpeningTimeMs();
+  const justOpened = shouldUseTimedSearch() && sinceOpening >= 0 && sinceOpening < FAST_REFRESH_WINDOW_MS;
+  return justOpened ? Math.min(FAST_REFRESH_MS, refreshTime) : refreshTime;
+}
+function waitForTargetTime() {
   const searchButton = document.querySelector(JOURNEY_SEARCH_BUTTON);
 
   if (!searchButton) {
@@ -1535,33 +1801,23 @@ function waitForTargetTime(targetTimeString) {
 
   if (!shouldUseTimedSearch()) {
     humanClick(searchButton);
+    markTime('searchClicked');
+    logStep('search', 'info', 'Search clicked.');
     return;
   }
 
+  logPageClockOffset();
+
+  const searchAt = getOpeningTimeMs() - searchSecondsBefore * 1000;
   const intervalId = setInterval(() => {
-    // Extract the current time element
-    const currentTimeElement = document.querySelector(CURRENT_TIME);
-
-    if (!currentTimeElement) {
-      Logger.error('Current time element not found.');
+    if (Date.now() >= searchAt) {
       clearInterval(intervalId);
-      return;
-    }
-
-    const currentDateTimeString = currentTimeElement.textContent.trim();
-    const timeMatch = currentDateTimeString.match(/\[(\d+:\d+:\d+)\]/);
-
-    if (!timeMatch) {
-      Logger.error('Current time format not recognized:', currentDateTimeString);
-      clearInterval(intervalId);
-      return;
-    }
-
-    if (hasReachedTargetTime(timeMatch[1], targetTimeString)) {
+      Logger.info('Search time reached (device clock, IST):', getIstTimeString());
       humanClick(searchButton);
-      clearInterval(intervalId);
+      markTime('searchClicked');
+      logStep('search', 'info', `Search clicked ${((getOpeningTimeMs() - Date.now()) / 1000).toFixed(1)} s before booking opens.`);
     }
-  }, 1000);
+  }, 100);
 }
 async function getSettings() {
   return new Promise((resolve) => {
@@ -1579,6 +1835,7 @@ async function getSettings() {
       username = items.username;
       password = items.password;
       targetTime = items.targetTime;
+      searchSecondsBefore = Number(items.searchSecondsBefore ?? 30);
       passengerList = items.passengerList;
       infantList = items.infantList || [];
       showInfant = items.showInfant || false;
@@ -1644,6 +1901,136 @@ async function dismissLanguagePopup() {
     }
 }
 
+// What this run was set up to do, for the booking history. No login, passenger
+// or contact details.
+function getRunPlan() {
+  const passengers = (masterData ? passengerNames : passengerList) || [];
+  return {
+    trainNumber,
+    from,
+    to,
+    journeyDate: dateString,
+    quota: quotaType,
+    accommodationClass,
+    openingAt: shouldUseTimedSearch() ? getOpeningTimeMs() : null,
+    searchSecondsBefore,
+    refreshTime,
+    passengers: passengers.filter((passenger) => passenger && passenger.isSelected).length,
+    infants: showInfant ? (infantList || []).filter((infant) => infant.isSelected).length : 0,
+    masterData,
+    paymentMethod,
+    paymentProvider,
+    autoPay,
+  };
+}
+
+// Every message IRCTC pops up during a run goes into the booking history, so a
+// stalled run shows why. Also records when IRCTC ends the session.
+function watchIrctcMessages() {
+  const lastSeen = new Map();
+  const shownText = new WeakMap();
+  let sessionEnded = false;
+  let pending = false;
+
+  const check = () => {
+    pending = false;
+    for (const toast of document.querySelectorAll(IRCTC_TOAST)) {
+      const text = toast.textContent.trim().replace(/\s+/g, ' ');
+      if (!text || !isElementVisible(toast)) continue;
+      // Every new message counts for the run's decisions (a failed step, a
+      // block); the log skips repeats of the same text within 10 s.
+      if (shownText.get(toast) !== text) {
+        shownText.set(toast, text);
+        recordMessage(text);
+      }
+      if (Date.now() - (lastSeen.get(text) || 0) < 10000) continue;
+      lastSeen.set(text, Date.now());
+      const level = /error/.test(toast.className) ? 'error' : /warn/.test(toast.className) ? 'warn' : 'info';
+      logStep(currentStage(), level, `IRCTC: ${text}`);
+    }
+    if (!sessionEnded && location.pathname.endsWith('/error')) {
+      sessionEnded = true;
+      logStep(currentStage(), 'error', 'IRCTC showed "Sorry!!! Please Try again!!" and ended the session.');
+      endRun('failed', 'IRCTC ended the session ("Sorry!!! Please Try again!!").');
+    }
+  };
+
+  new MutationObserver(() => {
+    if (pending) return;
+    pending = true;
+    setTimeout(check, 200);
+  }).observe(document.body, { childList: true, subtree: true });
+}
+
+// After payment the gateway sends the user back to IRCTC's booking-confirm page.
+// That is a fresh page load, so pick the run up again and record how it ended.
+// The booking result IRCTC shows: 'booked', 'failed', or 'bank' (back on the
+// payment options after a gateway, i.e. the bank declined), else null. Before
+// paying, the payment options page is just the payment page, so 'bank' only
+// counts when coming back from a gateway.
+function shownBookingResult(afterGateway) {
+  if (document.querySelector(BOOKING_CONFIRMATION)) return 'booked';
+  if (document.querySelector(BOOKING_FAILED)) return 'failed';
+  if (afterGateway && location.pathname.includes('bkgPaymentOptions')) return 'bank';
+  return null;
+}
+async function recordBookingResult() {
+  if (!(await resumeLatestRun(60 * 60 * 1000))) return;
+  markTime('confirmation');
+  logStep('confirmation', 'info', 'Back on IRCTC after payment.');
+  const shown = await waitForCondition(() => shownBookingResult(true), 3 * 60 * 1000, 500);
+  await recordShownResult(shown);
+}
+// IRCTC eWallet pays inside IRCTC's own page: no gateway and no page load, so
+// recordBookingResult never ran (4 Dec: booked, but the run stopped at "Pay &
+// Book clicked"). Watch this page for the result instead. After a gateway
+// payment the page leaves for the bank and this simply ends with it.
+async function waitForResultInPage() {
+  const shown = await waitForCondition(() => (location.pathname.endsWith('/error') ? 'ended' : shownBookingResult(false)), 15 * 60 * 1000, 500);
+  if (shown === 'ended') return; // the message watcher ends the run
+  if (!shown) {
+    logStep('payment', 'warn', 'No booking result appeared on this page within 15 minutes.');
+    return;
+  }
+  markTime('confirmation');
+  logStep('confirmation', 'info', 'Booking result shown.');
+  await recordShownResult(shown);
+}
+async function recordShownResult(shown) {
+  if (shown === 'booked') {
+    await delay(1000); // let the passenger table render
+    // innerText keeps the line breaks between fields; textContent glued
+    // "TQWL/15" to the next label ("Current Status") and recorded "TQWL/15C".
+    const text = document.querySelector(BOOKING_CONFIRMATION).innerText;
+    const statuses = [...new Set(text.match(/\b(?:CNF|RAC|[A-Z]{0,4}WL)(?:\/[A-Z0-9]+)*/g) || [])];
+    const pnr = (text.match(/PNR[^0-9]{0,20}(\d{10})/) || [])[1] || '';
+    setResult({ pnr, statuses });
+    logStep('confirmation', 'info', `Ticket booked: ${statuses.join(', ') || 'status not shown'}.`);
+    const outcome = !statuses.length ? 'booked'
+      : statuses.some((status) => /WL/.test(status)) ? 'waitlisted'
+      : statuses.some((status) => /^RAC/.test(status)) ? 'rac'
+      : 'confirmed';
+    await endRun(outcome);
+  } else if (shown === 'failed') {
+    const message = document.querySelector(BOOKING_FAILED).textContent.trim().replace(/\s+/g, ' ');
+    logStep('confirmation', 'error', `IRCTC: ${message}`);
+    await endRun('failed-after-payment', message);
+  } else if (shown === 'bank') {
+    logStep('confirmation', 'error', 'Payment failed at the bank; IRCTC went back to payment options.');
+    await endRun('payment-failed', 'Payment failed at the bank.');
+  } else {
+    logStep('confirmation', 'warn', 'No booking result shown within 3 minutes.');
+    await endRun('unknown', 'No booking result shown.');
+  }
+}
+// Wait for the next page. If the script had handed the run to you (you took
+// over, a block, or IRCTC kept failing), it takes it back from here.
+async function pickUpAt(selector, stage, label, handedOver) {
+  if (handedOver) logStep(currentStage(), 'info', `Waiting for the ${label.toLowerCase()}; the script picks up there.`);
+  await waitForElementToAppear(selector);
+  if (handedOver) logStep(stage, 'info', `${label} opened: the script picks up from here.`);
+  if (!isBlocked()) setControl('running');
+}
 async function executeFunctions() {
   Logger.info("User script running!");
 
@@ -1658,6 +2045,17 @@ async function executeFunctions() {
     // read the passenger information for ticket booking
     await getSettings();
 
+    // Back from the payment gateway: record how the booking ended. Nothing to automate.
+    if (location.pathname.startsWith('/nget/booking-confirm')) {
+      await recordBookingResult();
+      return;
+    }
+
+    await startRun(getRunPlan());
+    watchIrctcMessages();
+    watchIrctcResponses();
+    watchUserClicks();
+
     // wait for home page to load
     await waitForElementToAppear(APP_HEADER);
 
@@ -1667,50 +2065,69 @@ async function executeFunctions() {
     // login page < Page 0 > (a prompt will appear to fill captcha)
     await login();
     await waitForAppLoginToDisappear();
+    markTime('loggedIn');
+    logStep('login', 'info', 'Logged in.');
     await callSearchTrainComponent();
-    waitForTargetTime(targetTime);
+    logStep('search', 'info', 'Search form filled.');
+    waitForTargetTime();
     
     // wait for train list page to load
     await waitForElementToAppear(TRAIN_LIST_COMPONENT);
+    markTime('trainList');
+    logStep('trainList', 'info', 'Train list loaded.');
 
     // select train and accommodation class < Page 1 >
-    await bookTicket();
+    const trainList = await bookTicket();
+    if (trainList === 'stopped' || trainList === 'ended') return;
 
-    if(autoProcessPopup){
-      await closePopupToProceed();
-    }
+    // Passenger Input and Payment Type < Page 2 >. Also where the script picks
+    // up again if you took over the train list, IRCTC blocked the connection or
+    // kept failing.
+    await pickUpAt(PASSENGER_APP_COMPONENT, 'passenger', 'Passenger page', trainList !== 'done');
+    markTime('passengerPage');
+    logStep('passenger', 'info', 'Passenger page loaded.');
+    const passenger = await addPassengerInputAndContinue();
+    if (passenger === 'ended') return;
 
-    // Wait for passenger page to load
-    await waitForElementToAppear(PASSENGER_APP_COMPONENT);
+    // Wait for the ticket review page
+    await pickUpAt(REVIEW_COMPONENT, 'review', 'Review page', passenger !== 'done');
+    markTime('reviewPage');
+    logStep('review', 'info', bookNowClickedAt
+      ? `Review page loaded ${((Date.now() - bookNowClickedAt) / 1000).toFixed(1)} s after Book Now.`
+      : 'Review page loaded.');
 
-    // Passenger Input and Payment Type < Page 2 >
-    await addPassengerInputAndContinue();
-
-    // Wait for the ticket review and Captcha page load
-    await waitForElementToAppear(REVIEW_COMPONENT);
-
-    // Review and Captcha <Page 3>   (a prompt will appear to fill captcha)
-    await handleCaptchaAndContinue();
+    // Review journey <Page 3>
+    const review = await continueFromReview();
+    if (review === 'ended') return;
 
     // Wait for the app-payment-options element to appear on the page after the transition
-    await waitForElementToAppear(PAYMENT_COMPONENT);
+    await pickUpAt(PAYMENT_COMPONENT, 'payment', 'Payment page', review !== 'done');
+    markTime('paymentPage');
+    logStep('payment', 'info', 'Payment page loaded.');
+    setResult({ outcome: 'reached-payment' });
+    await flushRun();
 
     // Payment Selection <Page 4>
     await selectPaymentMethod();
     await selectPaymentProvider();
 
-    if (autoPay) {
+    if (autoPay && isBlocked()) {
+      logStep('payment', 'warn', 'IRCTC is still blocking this connection, so the script leaves Pay & Book to you.');
+    } else if (autoPay) {
       await clickPayButton();
 
       // Payment Confirmation for Ewallet <Page 5>
-      if (paymentMethod === EWALLET_IRCTC_DEFAULT) {
-        await waitForElementToAppear(EWALLET_COMPONENT);
-        await clickEwalletConfirmButton();
-      }
+      if (paymentMethod === EWALLET_IRCTC_DEFAULT) await confirmEwalletPayment();
     }
+
+    // Booking result < Page 6 >: shown in this page after eWallet (or if you
+    // pay yourself with it); a gateway payment leaves the page and the result is
+    // read when IRCTC loads booking-confirm again.
+    await waitForResultInPage();
   } catch (error) {
     Logger.error("An error occurred during execution:", error);
-    // You can add additional error handling here if needed
+    logStep(currentStage(), 'error', `Script error: ${error && error.message ? error.message : error}`);
+    endRun('failed', error && error.message ? error.message : String(error));
   }
 }
 
