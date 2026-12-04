@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="chrome-extension/assets/icon-128.png" alt="" width="44" height="44" align="center">&nbsp;Tatkal Ticket Booking</h1>
+<h1><img src="chrome-extension/assets/icon-128.png" alt="" width="44" height="44" align="absmiddle">&nbsp;Tatkal Ticket Booking</h1>
 
 <p><b>Fills your Tatkal, General and Opening Day train bookings on IRCTC's website, in your own browser.</b></p>
 
