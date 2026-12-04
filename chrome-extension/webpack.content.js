@@ -48,7 +48,9 @@ module.exports = {
     new webpack.DefinePlugin({ __BUILD_COMMIT__: JSON.stringify(buildCommit()) }),
     new CopyWebpackPlugin({
       patterns: [
-        { from: "manifest.json", to: "." },  
+        { from: "manifest.json", to: "." },
+        // The license travels with the extension: most people only ever get the zip.
+        { from: "../LICENSE", to: "." },
         { from: "src/sw.js", to: "." }, 
         { from: "assets", to: "assets" },
         {from:"options.css", to:"."}

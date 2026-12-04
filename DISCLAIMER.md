@@ -10,7 +10,7 @@ The extension is an independent, open-source project. It is not made, endorsed, 
 
 ## 2. Provided "as is"
 
-The extension is free and provided "as is", without warranty of any kind, as set out in the [MIT License](LICENSE). In particular, there is no promise that:
+The extension is free and provided "as is", without warranty of any kind, as set out in its [license](LICENSE) (PolyForm Noncommercial 1.0.0). In particular, there is no promise that:
 - it will get you a ticket, a confirmed berth, or any particular seat;
 - it will work on any given day or time, or after IRCTC changes its website;
 - it is free of mistakes.
@@ -27,7 +27,7 @@ IRCTC's terms restrict automated tools. IRCTC can block a connection, refuse a b
 
 ## 4. Personal use only
 
-Use the extension only for your own journeys and those of people travelling with you. Don't use it as a ticket agent, to book in bulk, to resell tickets or to earn money from bookings. The project doesn't support that kind of use and won't add features for it.
+Use the extension only for your own journeys and those of people travelling with you. Don't use it as a ticket agent, to book in bulk, to resell tickets or to earn money from bookings. The license doesn't allow commercial use of the extension or its code, the project doesn't support that kind of use, and it won't add features for it.
 
 ## 5. No liability
 
