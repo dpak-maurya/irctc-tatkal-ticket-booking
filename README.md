@@ -8,7 +8,7 @@
 [![Stable release](https://img.shields.io/github/v/release/dpak-maurya/train-ticket-booking?sort=semver&label=stable)](https://github.com/dpak-maurya/train-ticket-booking/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/dpak-maurya/train-ticket-booking/build-and-release.yml?label=build)](https://github.com/dpak-maurya/train-ticket-booking/actions/workflows/build-and-release.yml)
 [![Downloads](https://img.shields.io/github/downloads/dpak-maurya/train-ticket-booking/total?label=downloads)](https://github.com/dpak-maurya/train-ticket-booking/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)](LICENSE)
 <br>
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?logo=googlechrome&logoColor=white)
 ![Chrome 120+](https://img.shields.io/badge/Chrome-120%2B-4285F4?logo=googlechrome&logoColor=white)
@@ -23,7 +23,7 @@
 [Ideas](https://github.com/dpak-maurya/train-ticket-booking/discussions/categories/ideas) ·
 [Roadmap](#roadmap)
 
-<sub>Unofficial and free. Not affiliated with IRCTC. Use it at your own risk and within IRCTC's terms: see the <a href="DISCLAIMER.md">disclaimer</a>.</sub>
+<sub>Unofficial and free for personal use; commercial use isn't allowed. Not affiliated with IRCTC. Use it at your own risk and within IRCTC's terms: see the <a href="DISCLAIMER.md">disclaimer</a>.</sub>
 
 </div>
 
@@ -114,6 +114,6 @@ npm run simulate               # test the booking script against a simulated IRC
 - **[Disclaimer and terms of use](DISCLAIMER.md):** unofficial, provided "as is", personal use only, no liability for missed tickets, payments or blocked accounts.
 - **[Privacy policy](PRIVACY.md):** everything stays on your computer; no servers, analytics or ads.
 - **[Security policy](SECURITY.md):** report security problems privately.
-- **[License](LICENSE):** MIT.
+- **[License](LICENSE):** [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0). Free for personal use and non-profit organisations; **commercial use is not allowed**, including selling the extension or offering bookings as a paid service. Provided "as is", with no liability.
 
 IRCTC is a trademark of its owner and is named here only to describe what the extension works with.

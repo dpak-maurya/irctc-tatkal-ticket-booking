@@ -47,6 +47,6 @@ npm run screenshots  # README screenshots from dist/, with demo data
 
 ## License
 
-By contributing, you agree that your contribution is licensed under the [MIT License](LICENSE).
+The project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE): free for personal and non-profit use, no commercial use. By contributing, you agree that your contribution is licensed under the same terms, and that the maintainer may release future versions of the project, including your contribution, under other terms.
 
 Please also follow the [Code of Conduct](CODE_OF_CONDUCT.md).
