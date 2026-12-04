@@ -59,7 +59,7 @@ import {
   Ui,
 } from './guideParts';
 
-const ISSUES_URL = 'https://github.com/dpak-maurya/irctc-tatkal-ticket-booking/issues';
+const ISSUES_URL = 'https://github.com/dpak-maurya/train-ticket-booking/issues';
 
 // Mirrors FAST_REFRESH_MS and FAST_REFRESH_WINDOW_MS in chrome-extension/src/scripts/user-script.js.
 const FAST_REFRESH_MS = 2000;
