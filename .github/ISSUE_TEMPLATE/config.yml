@@ -1,0 +1,12 @@
+# Blank issues stay allowed: the extension's "Report on GitHub" button opens one with the log filled in.
+blank_issues_enabled: true
+contact_links:
+  - name: Idea or feature request
+    url: https://github.com/dpak-maurya/train-ticket-booking/discussions/categories/ideas
+    about: Suggest it in Discussions first; agreed ideas become issues.
+  - name: Question or help with setup
+    url: https://github.com/dpak-maurya/train-ticket-booking/discussions/categories/q-a
+    about: Ask in Discussions.
+  - name: Security problem
+    url: https://github.com/dpak-maurya/train-ticket-booking/security/policy
+    about: Report it privately, not in a public issue.

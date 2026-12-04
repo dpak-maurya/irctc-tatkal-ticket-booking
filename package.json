@@ -13,6 +13,7 @@
     "build": "npm run build:chrome && npm run build:react",
     "build:test": "node scripts/build-test.js",
     "simulate": "node scripts/simulate-booking.js",
+    "screenshots": "node scripts/screenshots.js",
     "clean": "node scripts/clean.js",
     "version:sync": "node scripts/sync-version.js",
     "version:bump:patch": "npm version patch --no-git-tag-version && npm run version:sync",

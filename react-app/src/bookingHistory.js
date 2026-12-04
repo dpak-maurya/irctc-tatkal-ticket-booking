@@ -139,5 +139,5 @@ export function getIssueUrl(run, privateStrings) {
     ? `${log.slice(0, ISSUE_LOG_LIMIT)}\n... (cut short: the full log is in your clipboard, paste it below)`
     : log;
   const body = `Describe what you saw (optional):\n\n\n\`\`\`\n${shown}\n\`\`\``;
-  return `https://github.com/dpak-maurya/irctc-tatkal-ticket-booking/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+  return `https://github.com/dpak-maurya/train-ticket-booking/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
 }
